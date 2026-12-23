@@ -1,0 +1,27 @@
+#!/bin/zsh
+set -euo pipefail
+mode=${1:-review}
+if [[ "$mode" != review && "$mode" != read ]]; then
+    print -u2 'Usage: launch [review|read] path/to/script.md'
+    exit 2
+fi
+if [[ $# -ne 2 || ! -f "$2" ]]; then
+    print -u2 'Choose an existing Markdown script.'
+    exit 2
+fi
+script_path=${2:A}
+if [[ ${script_path:l} != *.md && ${script_path:l} != *.markdown ]]; then
+    print -u2 'Choose a Markdown script.'
+    exit 2
+fi
+launch_args=(-b com.seconddraft.review)
+if [[ -n "${SECOND_DRAFT_APP:-}" ]]; then
+    launch_args=(-a "$SECOND_DRAFT_APP")
+fi
+if [[ "$mode" == read ]]; then
+    # Encode UTF-8 bytes, including spaces, so the app receives the original path.
+    encoded_path=$(/usr/bin/perl -e '$path = $ARGV[0]; $path =~ s/([^A-Za-z0-9._~-])/sprintf("%%%02X", ord($1))/ge; print $path' "$script_path")
+    /usr/bin/open "${launch_args[@]}" "seconddraft://review?path=$encoded_path&read=1"
+else
+    /usr/bin/open "${launch_args[@]}" "$script_path"
+fi

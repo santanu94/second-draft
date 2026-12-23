@@ -1,0 +1,20 @@
+#!/bin/zsh
+set -euo pipefail
+project_dir=${0:A:h:h}
+app_dir="$project_dir/build/Second Draft.app"
+usage() { print 'Usage: second-draft [review|read] [absolute-or-relative-script.md]'; }
+mode=${1:-review}
+if [[ "$mode" == --help || "$mode" == -h ]]; then usage; exit 0; fi
+if [[ "$mode" == review || "$mode" == read ]]; then [[ $# -gt 0 ]] && shift; else mode=review; fi
+if [[ ! -d "$app_dir" ]]; then "$project_dir/bin/build-app"; fi
+if [[ $# -eq 0 ]]; then open -a "$app_dir"; exit 0; fi
+if [[ $# -ne 1 || ! -f "$1" ]]; then usage; exit 2; fi
+script_path=${1:A}
+if [[ ${script_path:l} != *.md && ${script_path:l} != *.markdown ]]; then print -u2 'Choose a Markdown script.'; exit 2; fi
+if [[ "$mode" == read ]]; then
+    read_url=$(python3 -c 'import sys, urllib.parse; print("seconddraft://review?" + urllib.parse.urlencode({"path": sys.argv[1], "read": "1"}, quote_via=urllib.parse.quote))' "$script_path")
+    open -a "$app_dir" "$read_url"
+else
+    open -a "$app_dir" "$script_path"
+fi
+print 'Opened Second Draft.'

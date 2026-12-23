@@ -1,0 +1,30 @@
+#!/bin/zsh
+set -euo pipefail
+installer_dir=${0:A:h}
+source_dir="$installer_dir/../integration/second-draft"
+if [[ ! -d "$source_dir" ]]; then source_dir="$installer_dir/second-draft"; fi
+if [[ ! -f "$source_dir/SKILL.md" || ! -f "$source_dir/scripts/launch" ]]; then
+    print -u2 'Could not find the Second Draft skill next to the installer.'
+    exit 1
+fi
+replace=false
+if [[ $# -gt 0 ]]; then
+    if [[ $# -eq 1 && "$1" == --replace ]]; then replace=true; else print -u2 'Usage: install-integrations [--replace]'; exit 2; fi
+fi
+skill_roots=("${CODEX_HOME:-$HOME/.codex}/skills" "$HOME/.claude/skills")
+for skill_root in "${skill_roots[@]}"; do
+    skill_dir="$skill_root/second-draft"
+    if [[ -e "$skill_dir" && ! -d "$skill_dir" ]]; then print -u2 "Cannot install at $skill_dir"; exit 1; fi
+    if [[ -f "$skill_dir/SKILL.md" && "$replace" != true ]] && ! cmp -s "$source_dir/SKILL.md" "$skill_dir/SKILL.md"; then
+        print -u2 "An existing Second Draft skill differs at $skill_dir/SKILL.md. Use --replace to update it."
+        exit 1
+    fi
+done
+for skill_root in "${skill_roots[@]}"; do
+    skill_dir="$skill_root/second-draft"
+    mkdir -p "$skill_dir/scripts"
+    cp "$source_dir/SKILL.md" "$skill_dir/SKILL.md"
+    cp "$source_dir/scripts/launch" "$skill_dir/scripts/launch"
+    chmod +x "$skill_dir/scripts/launch"
+    print "Installed $skill_dir/SKILL.md"
+done
