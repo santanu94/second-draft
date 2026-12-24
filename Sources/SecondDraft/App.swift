@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import SecondDraftControl
 
 @main
 struct SecondDraftApp: App {
@@ -10,6 +11,7 @@ struct SecondDraftApp: App {
                 .frame(minWidth: 880, minHeight: 600)
                 .onOpenURL { model.openLink($0) }
                 .task {
+                    model.bridge.start(model: model)
                     let args = CommandLine.arguments.dropFirst()
                     if let path = args.first(where: { !$0.hasPrefix("-") && $0.hasSuffix(".md") }) {
                         model.open(URL(fileURLWithPath: path), readAloud: args.contains("--read"))
@@ -25,6 +27,7 @@ struct SecondDraftApp: App {
                 Button("Add Comment") { model.commentOnSelection() }.keyboardShortcut("m", modifiers: [.command, .shift]).disabled(model.selection.isEmpty)
                 Button("Pause & Dictate Comment") { model.commentWhileListening() }.keyboardShortcut("d", modifiers: [.command, .shift]).disabled(model.document == nil)
                 Button("Export Review Notes…") { model.exportNotes() }.keyboardShortcut("e", modifiers: [.command, .shift]).disabled(model.document == nil)
+                Button("End Temporary Review") { model.endSession() }.keyboardShortcut("w", modifiers: [.command, .shift]).disabled(model.reviewSession == nil)
             }
             CommandMenu("Narration") {
                 Button("Play / Pause") { model.narrator.toggle() }.keyboardShortcut(.space, modifiers: [])
@@ -33,6 +36,7 @@ struct SecondDraftApp: App {
                 Button("Next Passage") { model.narrator.seek(model.narrator.index + 1) }.keyboardShortcut(.rightArrow, modifiers: [.command, .option])
             }
         }
+        Settings { NarrationSettings(narrator: model.narrator) }
     }
 }
 
@@ -108,6 +112,10 @@ struct ReviewWindow: View {
                 }.help(document.url.path)
             }
             Spacer(minLength: 6)
+            if model.reviewSession != nil {
+                Button { model.endSession() } label: { Label("End review", systemImage: "stop.circle") }
+                    .buttonStyle(ReviewButtonStyle(kind: .secondary)).help("End the temporary review and save comments")
+            }
             if model.document != nil {
                 Button { model.commentOnSelection(); showComments = true } label: { Label("Comment", systemImage: "bubble.left") }
                     .buttonStyle(ReviewButtonStyle(kind: .secondary))
@@ -350,19 +358,21 @@ struct PlayerBar: View {
             }
             HStack(spacing: 12) {
                 HStack(spacing: 10) {
-                    Image(systemName: narrator.playing ? "waveform" : "headphones")
+                    Image(systemName: narrator.playing || narrator.preparing ? "waveform" : "headphones")
                         .font(.system(size: 18, weight: .medium)).foregroundStyle(ReviewPalette.tint)
                         .frame(width: 42, height: 42)
                         .background(ReviewPalette.selected, in: RoundedRectangle(cornerRadius: 11))
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 5) {
                             if narrator.playing { Circle().fill(ReviewPalette.tint).frame(width: 6, height: 6) }
-                            Text(narrator.playing ? "Reading aloud" : ready ? "Narration paused" : "Narration")
+                            Text(narrator.preparing ? "Preparing AI narration" : narrator.playing ? "Reading aloud" : ready ? "Narration paused" : "Narration")
                                 .font(.system(size: 10, weight: .semibold)).foregroundStyle(ReviewPalette.quiet)
                         }
                         Text(narrator.current?.section.isEmpty == false ? narrator.current?.section ?? "" : model.document == nil ? "Open a script to listen" : "Ready to listen")
                             .font(.system(size: 13, weight: .semibold)).foregroundStyle(ReviewPalette.text).lineLimit(1)
-                        if !model.status.isEmpty { Text(model.status).font(.system(size: 10)).foregroundStyle(ReviewPalette.subtle).lineLimit(1) }
+                        if let error = narrator.error {
+                            Text(error).font(.system(size: 10)).foregroundStyle(.red).lineLimit(2).help(error)
+                        } else if !model.status.isEmpty { Text(model.status).font(.system(size: 10)).foregroundStyle(ReviewPalette.subtle).lineLimit(1) }
                     }
                 }.frame(minWidth: 135, idealWidth: 250, maxWidth: 270, alignment: .leading)
                 Spacer(minLength: 7)
@@ -370,12 +380,12 @@ struct PlayerBar: View {
                     Button { narrator.seek(narrator.index - 1) } label: { Image(systemName: "backward.end.fill").font(.system(size: 15)) }
                         .buttonStyle(ReviewButtonStyle(horizontal: 7, vertical: 8)).help("Previous passage").accessibilityLabel("Previous passage")
                     Button { model.dictation.stop(); narrator.toggle() } label: {
-                        Image(systemName: narrator.playing ? "pause.fill" : "play.fill").font(.system(size: 18, weight: .semibold))
-                            .offset(x: narrator.playing ? 0 : 1).frame(width: 46, height: 46)
+                        Image(systemName: narrator.playing || narrator.preparing ? "pause.fill" : "play.fill").font(.system(size: 18, weight: .semibold))
+                            .offset(x: narrator.playing || narrator.preparing ? 0 : 1).frame(width: 46, height: 46)
                             .background(ReviewPalette.action, in: Circle()).foregroundStyle(.white)
                             .shadow(color: ReviewPalette.action.opacity(0.18), radius: 6, y: 2)
-                    }.buttonStyle(.plain).help(narrator.playing ? "Pause narration" : "Play narration")
-                        .accessibilityLabel(narrator.playing ? "Pause narration" : "Play narration")
+                    }.buttonStyle(.plain).help(narrator.playing || narrator.preparing ? "Pause narration" : "Play narration")
+                        .accessibilityLabel(narrator.playing || narrator.preparing ? "Pause narration" : "Play narration")
                         .opacity(ready && model.draft == nil ? 1 : 0.43)
                     Button { narrator.seek(narrator.index + 1) } label: { Image(systemName: "forward.end.fill").font(.system(size: 15)) }
                         .buttonStyle(ReviewButtonStyle(horizontal: 7, vertical: 8)).help("Next passage").accessibilityLabel("Next passage")
@@ -386,11 +396,25 @@ struct PlayerBar: View {
                 Spacer(minLength: 7)
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 4) {
+                        Text("Engine").font(.system(size: 10, weight: .medium)).foregroundStyle(ReviewPalette.quiet)
+                        Picker("Engine", selection: Binding(get: { narrator.provider }, set: { narrator.changeProvider($0) })) {
+                            Text("macOS").tag(NarrationProvider.macOS)
+                            Text("OpenAI").tag(NarrationProvider.openAI)
+                            if narrator.provider == .assistant { Text("Chat voice").tag(NarrationProvider.assistant) }
+                        }.frame(width: 93).labelsHidden().controlSize(.small).help("Choose offline or AI-generated documentary narration")
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
                         Text("Voice").font(.system(size: 10, weight: .medium)).foregroundStyle(ReviewPalette.quiet)
-                        Picker("Voice", selection: Binding(get: { narrator.voiceID }, set: { narrator.changeVoice($0) })) {
-                            Text("Automatic").tag("")
-                            ForEach(narrator.voices, id: \.identifier) { voice in Text("\(voice.name) (\(voice.language))").tag(voice.identifier) }
-                        }.frame(maxWidth: 145).labelsHidden().help("Narrator voice").controlSize(.small)
+                        if narrator.provider == .openAI {
+                            Picker("Voice", selection: Binding(get: { narrator.documentaryVoice }, set: { narrator.changeDocumentaryVoice($0) })) {
+                                ForEach(DocumentaryClient.voices, id: \.self) { Text($0.capitalized).tag($0) }
+                            }.frame(width: 90).labelsHidden().help("AI-generated documentary voice").controlSize(.small)
+                        } else {
+                            Picker("Voice", selection: Binding(get: { narrator.voiceID }, set: { narrator.changeVoice($0) })) {
+                                Text("Automatic").tag("")
+                                ForEach(narrator.voices, id: \.identifier) { voice in Text("\(voice.name) (\(voice.language))").tag(voice.identifier) }
+                            }.frame(maxWidth: 115).labelsHidden().help("Narrator voice").controlSize(.small)
+                        }
                     }
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Speed").font(.system(size: 10, weight: .medium)).foregroundStyle(ReviewPalette.quiet)

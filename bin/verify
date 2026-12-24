@@ -2,5 +2,5 @@
 set -euo pipefail
 project_dir=${0:A:h:h}
 mkdir -p "$project_dir/.build/module-cache"
-swiftc -module-cache-path "$project_dir/.build/module-cache" "$project_dir/Sources/SecondDraft/Script.swift" "$project_dir/Tests/SecondDraftTests/ScriptTests.swift" -o "$project_dir/.build/verify"
+swiftc -module-cache-path "$project_dir/.build/module-cache" "$project_dir/Sources/SecondDraft/Script.swift" "$project_dir/Sources/SecondDraft/Documentary.swift" "$project_dir/Tests/SecondDraftTests/ScriptTests.swift" -o "$project_dir/.build/verify"
 "$project_dir/.build/verify" "$@"

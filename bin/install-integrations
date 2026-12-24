@@ -25,6 +25,7 @@ for skill_root in "${skill_roots[@]}"; do
     mkdir -p "$skill_dir/scripts"
     cp "$source_dir/SKILL.md" "$skill_dir/SKILL.md"
     cp "$source_dir/scripts/launch" "$skill_dir/scripts/launch"
+    if [[ -f "$source_dir/mcp.json" ]]; then cp "$source_dir/mcp.json" "$skill_dir/mcp.json"; fi
     chmod +x "$skill_dir/scripts/launch"
     print "Installed $skill_dir/SKILL.md"
 done

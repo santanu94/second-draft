@@ -1,0 +1,36 @@
+#!/bin/zsh
+set -euo pipefail
+app_dir=${1:-/Applications/Second Draft.app}
+app_dir=${app_dir:A}
+server="$app_dir/Contents/MacOS/SecondDraftMCP"
+if [[ ! -x "$server" ]]; then print -u2 'Install or build Second Draft 0.2 before registering MCP.'; exit 1; fi
+codex_cli=$(command -v codex || true)
+if [[ -z "$codex_cli" ]]; then codex_cli='/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex'; fi
+if [[ -x "$codex_cli" ]]; then
+    "$codex_cli" mcp add second-draft --env "SECOND_DRAFT_APP=$app_dir" -- "$server"
+else
+    print -u2 'Codex CLI was not found. Add the Second Draft MCP server manually using the included command.'
+fi
+python3 - "$server" "$app_dir" <<'PY'
+import json, os, pathlib, sys, tempfile
+server, app = sys.argv[1:]
+for config in [pathlib.Path.home() / '.claude.json', pathlib.Path.home() / 'Library/Application Support/Claude/claude_desktop_config.json']:
+    config.parent.mkdir(parents=True, exist_ok=True)
+    existing = json.loads(config.read_text()) if config.exists() else {}
+    servers = existing.setdefault('mcpServers', {})
+    if not isinstance(servers, dict):
+        raise SystemExit(f'Invalid mcpServers object in {config}')
+    binding = {'command': server, 'args': [], 'env': {'SECOND_DRAFT_APP': app}}
+    if config.name == '.claude.json':
+        binding['type'] = 'stdio'
+    servers['second-draft'] = binding
+    mode = (config.stat().st_mode & 0o777) if config.exists() else 0o600
+    with tempfile.NamedTemporaryFile('w', dir=config.parent, prefix='.second-draft-', delete=False) as handle:
+        temporary = pathlib.Path(handle.name)
+        json.dump(existing, handle, indent=2, ensure_ascii=False)
+        handle.write('\n')
+    os.chmod(temporary, mode)
+    os.replace(temporary, config)
+    print(f'Registered Second Draft MCP in {config}')
+PY
+print 'Restart or start a new local Codex / Claude session to load the MCP server.'

@@ -2,9 +2,10 @@ import AVFoundation
 import Speech
 import Foundation
 import SwiftUI
+import SecondDraftControl
 
 @MainActor
-final class Narrator: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
+final class Narrator: NSObject, ObservableObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate {
     @Published private(set) var passages: [ScriptBlock] = []
     @Published private(set) var index = 0
     @Published private(set) var playing = false
@@ -12,6 +13,20 @@ final class Narrator: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     @Published var voiceID = UserDefaults.standard.string(forKey: "voiceID") ?? ""
     @Published var speed = UserDefaults.standard.object(forKey: "speed") as? Double ?? 1.0
     @Published var error: String?
+    @Published private(set) var preparing = false
+    @Published private(set) var provider = NarrationProvider(rawValue: UserDefaults.standard.string(forKey: "narrationProvider") ?? "") ?? .macOS
+    @Published private(set) var documentaryVoice = UserDefaults.standard.string(forKey: "documentaryVoice") ?? "cedar"
+    @Published private(set) var hasAPIKey = false
+    private var apiKey: String?
+    private let documentary = DocumentaryClient()
+    private let clips = NSCache<NSString, NSData>()
+    private var cloudPlayer: AVAudioPlayer?
+    private var cloudRun = UUID()
+    private var cloudTask: Task<Void, Never>?
+    private var renderTask: Task<Data, Error>?
+    private var nextRender: (key: String, task: Task<Data, Error>)?
+    private var cloudClip: DocumentaryClip?
+
     let voices = AVSpeechSynthesisVoice.speechVoices().filter { $0.language.hasPrefix("en") }
         .sorted { ($0.quality.rawValue, $0.name) > ($1.quality.rawValue, $1.name) }
     private let synthesizer = AVSpeechSynthesizer()
@@ -23,13 +38,41 @@ final class Narrator: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     override init() {
         super.init()
         synthesizer.delegate = self
+        clips.totalCostLimit = 24_000_000
+        refreshAPIKey()
     }
     func load(_ blocks: [ScriptBlock]) {
-        stop(); passages = blocks; index = 0; offset = 0; spokenRange = nil
+        endReview(); passages = blocks; index = 0; offset = 0; spokenRange = nil
     }
-    func toggle() { playing ? pause() : play() }
+    func toggle() { (playing || preparing) ? pause() : play() }
+    func refreshAPIKey() { apiKey = VoiceKeychain.load(); hasAPIKey = !(apiKey?.isEmpty ?? true) }
+    func configureAPIKey(_ key: String) throws {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw DocumentaryError.missingKey }
+        try VoiceKeychain.save(trimmed); refreshAPIKey()
+    }
+    func clearAPIKey() throws { pause(); try VoiceKeychain.remove(); refreshAPIKey(); clearCloudAudio() }
+    func changeProvider(_ value: NarrationProvider, persist: Bool = true) {
+        guard value != provider else { return }
+        let resume = playing || preparing
+        pause(); clearCloudAudio(); provider = value
+        if persist { UserDefaults.standard.set(value.rawValue, forKey: "narrationProvider") }
+        error = nil
+        if resume { play() }
+    }
+    func changeDocumentaryVoice(_ value: String) {
+        guard DocumentaryClient.voices.contains(value), value != documentaryVoice else { return }
+        let resume = playing || preparing
+        pause(); clearCloudAudio(); documentaryVoice = value
+        UserDefaults.standard.set(value, forKey: "documentaryVoice")
+        if resume { play() }
+    }
+
     func play() {
-        guard !playing, let current else { return }
+        guard !playing, !preparing, let current else { return }
+        error = nil
+        if provider == .assistant { return }
+        if provider == .openAI { playCloud(current); return }
         let full = current.text as NSString
         if offset >= full.length { offset = 0 }
         let text = full.substring(from: offset)
@@ -45,15 +88,27 @@ final class Narrator: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         synthesizer.speak(utterance)
     }
     func pause() {
+        if provider == .openAI {
+            cloudPlayer?.pause(); cloudRun = UUID(); cloudTask?.cancel(); cloudTask = nil
+            renderTask?.cancel(); renderTask = nil; nextRender?.task.cancel(); nextRender = nil
+            preparing = false; playing = false; return
+        }
         guard playing else { return }
         playing = false
         currentUtterance = nil
         synthesizer.stopSpeaking(at: .immediate)
     }
-    func stop() { pause(); offset = 0; spokenRange = nil }
+    func stop() { pause(); cloudPlayer?.stop(); cloudPlayer = nil; cloudClip = nil; offset = 0; spokenRange = nil }
+    func clearCloudAudio() {
+        cloudRun = UUID(); cloudTask?.cancel(); renderTask?.cancel(); nextRender?.task.cancel()
+        cloudTask = nil; renderTask = nil; nextRender = nil; cloudPlayer?.stop(); cloudPlayer = nil
+        cloudClip = nil; clips.removeAllObjects(); preparing = false
+    }
+    func endReview() { stop(); clearCloudAudio(); error = nil }
+
     func seek(_ position: Int) {
         guard !passages.isEmpty else { return }
-        let resume = playing
+        let resume = playing || preparing
         stop(); index = min(max(0, position), passages.count - 1)
         if resume { play() }
     }
@@ -61,14 +116,83 @@ final class Narrator: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         if let position = passages.firstIndex(where: { $0.id == line }) { seek(position) }
     }
     func changeVoice(_ id: String) {
-        let resume = playing; pause(); voiceID = id
+        let resume = playing || preparing; pause(); voiceID = id
         UserDefaults.standard.set(id, forKey: "voiceID")
         if resume { play() }
     }
     func changeSpeed(_ value: Double) {
-        let resume = playing; pause(); speed = value
+        let resume = playing || preparing; pause(); speed = value
         UserDefaults.standard.set(value, forKey: "speed")
+        if let player = cloudPlayer { player.rate = Float(value) }
         if resume { play() }
+    }
+    private func cacheKey(_ clip: DocumentaryClip) -> String { "\(documentaryVoice)\n\(clip.text)" }
+    private func clip(for block: ScriptBlock) -> DocumentaryClip? {
+        let units = DocumentaryClip.sentences(in: block.text)
+        return units.first { NSMaxRange($0.range) > offset } ?? units.first
+    }
+    private func nextClip(after clip: DocumentaryClip) -> DocumentaryClip? {
+        if let current, let next = DocumentaryClip.sentences(in: current.text).first(where: { $0.range.location >= NSMaxRange(clip.range) }) { return next }
+        if passages.indices.contains(index + 1) { return DocumentaryClip.sentences(in: passages[index + 1].text).first }
+        return nil
+    }
+    private func prefetch(after clip: DocumentaryClip, key: String) {
+        guard let next = nextClip(after: clip) else { return }
+        let id = cacheKey(next); guard clips.object(forKey: id as NSString) == nil, nextRender?.key != id else { return }
+        nextRender?.task.cancel()
+        let client = documentary, voice = documentaryVoice
+        nextRender = (id, Task { try await client.generate(text: next.text, voice: voice, key: key) })
+    }
+    private func playCloud(_ block: ScriptBlock) {
+        guard let key = apiKey, !key.isEmpty else { error = DocumentaryError.missingKey.localizedDescription; return }
+        guard let clip = clip(for: block) else { return }
+        if let player = cloudPlayer, cloudClip == clip {
+            player.rate = Float(speed); playing = player.play()
+            if playing { prefetch(after: clip, key: key) }
+            return
+        }
+        cloudPlayer?.stop(); cloudPlayer = nil; cloudClip = clip; offset = clip.range.location; spokenRange = clip.range
+        let id = cacheKey(clip), run = UUID(); cloudRun = run; preparing = true
+        let cached = clips.object(forKey: id as NSString) as Data?
+        let task: Task<Data, Error>?
+        if cached != nil { task = nil }
+        else if let queued = nextRender, queued.key == id { task = queued.task; nextRender = nil }
+        else {
+            nextRender?.task.cancel(); nextRender = nil
+            let client = documentary, voice = documentaryVoice
+            task = Task { try await client.generate(text: clip.text, voice: voice, key: key) }
+        }
+        renderTask = task
+        cloudTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let data: Data
+                if let cached { data = cached }
+                else if let task { data = try await task.value }
+                else { throw DocumentaryError.invalidAudio }
+                guard self.cloudRun == run, !Task.isCancelled else { return }
+                self.clips.setObject(data as NSData, forKey: id as NSString, cost: data.count)
+                let player = try AVAudioPlayer(data: data); player.delegate = self; player.enableRate = true; player.rate = Float(self.speed)
+                self.cloudPlayer = player; self.renderTask = nil; self.cloudTask = nil; self.preparing = false; self.playing = player.play()
+                if !self.playing { self.error = DocumentaryError.invalidAudio.localizedDescription; return }
+                self.prefetch(after: clip, key: key)
+            } catch {
+                guard self.cloudRun == run, !Task.isCancelled else { return }
+                self.preparing = false; self.playing = false; self.renderTask = nil; self.cloudTask = nil
+                self.error = error.localizedDescription
+            }
+        }
+    }
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        Task { @MainActor in
+            guard self.cloudPlayer === player, let clip = self.cloudClip, self.playing else { return }
+            self.cloudPlayer = nil; self.cloudClip = nil; self.playing = false
+            guard flag, let current = self.current else { self.error = DocumentaryError.invalidAudio.localizedDescription; return }
+            self.offset = NSMaxRange(clip.range); self.spokenRange = nil
+            if DocumentaryClip.sentences(in: current.text).contains(where: { $0.range.location >= self.offset }) { self.play() }
+            else if self.index + 1 < self.passages.count { self.index += 1; self.offset = 0; self.play() }
+            else { self.offset = 0; self.nextRender?.task.cancel(); self.nextRender = nil }
+        }
     }
     func currentAnchor() -> Anchor? {
         guard let current else { return nil }

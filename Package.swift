@@ -4,8 +4,13 @@ import PackageDescription
 let package = Package(
     name: "SecondDraft",
     platforms: [.macOS(.v14)],
-    products: [.executable(name: "SecondDraft", targets: ["SecondDraft"])],
+    products: [
+        .executable(name: "SecondDraft", targets: ["SecondDraft"]),
+        .executable(name: "SecondDraftMCP", targets: ["SecondDraftMCP"])
+    ],
     targets: [
-        .executableTarget(name: "SecondDraft", path: "Sources/SecondDraft")
+        .target(name: "SecondDraftControl"),
+        .executableTarget(name: "SecondDraft", dependencies: ["SecondDraftControl"]),
+        .executableTarget(name: "SecondDraftMCP", dependencies: ["SecondDraftControl"])
     ]
 )

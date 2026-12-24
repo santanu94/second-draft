@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "second-draft": {
+      "type": "stdio",
+      "command": "/Applications/Second Draft.app/Contents/MacOS/SecondDraftMCP",
+      "args": [],
+      "env": { "SECOND_DRAFT_APP": "/Applications/Second Draft.app" }
+    }
+  }
+}

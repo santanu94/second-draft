@@ -38,7 +38,16 @@ struct ScriptTests {
         let revised = ScriptParser.parse("> This is a new sentence.", url: url)
         let newReview = try store.load(revised)
         precondition(newReview.isEmpty)
-        print("All parser and review storage checks passed.")
+        let narration = "This is the first sentence. Here is another."
+        let clips = DocumentaryClip.sentences(in: narration)
+        precondition(clips.count == 2)
+        precondition(clips.map { (narration as NSString).substring(with: $0.range) } == clips.map(\.text))
+        let wave = DocumentaryClient.waveFile(pcm: Data([1, 0, 2, 0]))
+        precondition(wave.count == 48)
+        precondition(String(decoding: wave.prefix(4), as: UTF8.self) == "RIFF")
+        precondition(String(decoding: wave[8..<12], as: UTF8.self) == "WAVE")
+        precondition(wave.suffix(4) == Data([1, 0, 2, 0]))
+        print("All parser, review storage, sentence anchor and audio container checks passed.")
         for path in CommandLine.arguments.dropFirst() {
             let file = URL(fileURLWithPath: path)
             let script = ScriptParser.parse(try String(contentsOf: file, encoding: .utf8), url: file)
