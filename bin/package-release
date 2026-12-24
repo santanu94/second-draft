@@ -1,0 +1,28 @@
+#!/bin/zsh
+set -euo pipefail
+project_dir=${0:A:h:h}
+cd "$project_dir"
+app="$project_dir/build/Second Draft.app"
+plist="$app/Contents/Info.plist"
+version=$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$plist")
+[[ "$version" == $(/usr/bin/plutil -extract CFBundleShortVersionString raw Resources/Info.plist) ]]
+/usr/bin/codesign --verify --deep --strict "$app"
+architecture=$(/usr/bin/lipo -archs "$app/Contents/MacOS/SecondDraft")
+[[ "$architecture" == arm64 ]]
+release_dir="$project_dir/build/release"
+mkdir -p "$release_dir"
+stage=$(mktemp -d "$project_dir/build/.package-release.XXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+skills="$stage/Second-Draft-Skills-v$version"
+mkdir -p "$skills/second-draft/scripts"
+cp integration/second-draft/SKILL.md integration/second-draft/mcp.json "$skills/second-draft/"
+cp integration/second-draft/scripts/launch "$skills/second-draft/scripts/"
+cp bin/install-mcp bin/install-integrations README.md "$skills/"
+app_zip="Second-Draft-v$version-macOS-arm64.zip"
+skills_zip="Second-Draft-v$version-skills.zip"
+/usr/bin/ditto -c -k --sequesterRsrc --keepParent "$app" "$stage/$app_zip"
+/usr/bin/ditto -c -k --norsrc --keepParent "$skills" "$stage/$skills_zip"
+cd "$stage"
+/usr/bin/shasum -a 256 "$app_zip" "$skills_zip" > SHA256SUMS.txt
+mv -f "$app_zip" "$skills_zip" SHA256SUMS.txt "$release_dir/"
+print -r -- "Packaged $release_dir"
